@@ -30,6 +30,20 @@ The first three are individual screening runs. One 57,344-ID selection using ear
 
 At 125,600 input tokens per client, 1,024 generated each, Q4_0 target KV, Q8_0 draft KV, full Q8_0 draft, depth 1 and 262,144 total context, the unmodified base gave 78.7 and 79.4 combined wall tokens/s with split KV, versus 124.9 and 137.6 with `--kv-unified --kv-unified-per-slot 131072`. One fresh start per layout, two measured rounds each. See [#135](https://github.com/freriadoc/Avalon/issues/135#issuecomment-7643069684) for the first-client Q4_0 performance cliff and GPU support fix.
 
+On the experimental build with split KV and `LLAMA_QSA_SPLIT_GATHER=1`, keeping that full head and depth 1, a diagnostic round reached **139.6 wall** and 141.5 combined during overlap, 70.5 on the slower stream. All 523 paired target calls logged the gather path. Switching to shared Q1, 127,947 draft IDs and depth 3 gave **159.2, 167.8, 165.9** wall tokens/s in three untraced rounds. This last comparison changes multiple factors. These long-context measurements remain below 200 combined.
+
+### Standalone numerical check
+
+From this checkout with the HIP build in `build/` and the ROCm runtime on the library path, run the following on a free GPU. The optional HIP mode requires ROCm0. It executes the sparse graph on that backend, checks each gathered K and V value and compares attention against a dense CPU reference. The 32 cases cover Q4_0 and Q8_0, one and two streams, unequal live lengths and padding. All passed on gfx1101 with maximum absolute difference 0.000971. Thresholds were 0.0005 for gathered values and 0.002 for attention output.
+
+```sh
+c++ -std=c++17 -O2 -Isrc -Iggml/include tests/test-qwen4-split-qsa.cpp \
+  -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml -lggml-cpu -lggml-base \
+  -o build/bin/test-qwen4-split-qsa
+build/bin/test-qwen4-split-qsa
+ROCR_VISIBLE_DEVICES=0 build/bin/test-qwen4-split-qsa --hip
+```
+
 ## Opt-in changes for investigation
 
 * [Two-sequence GDN replay](https://github.com/Mittyman2001/Avalon/commit/8b4112d348948c5fb7a8090e2fdcab8ac9464b16) uses `LLAMA_GDN_REPLAY_MULTI=1`. Use separate snapshot files. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for state isolation and test scope.
