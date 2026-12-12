@@ -112,11 +112,17 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float * k_d = (const float *) src_k->data;
     // q and k left by the convolution in the first channels of its output (ggml_cuda_op_ssm_conv_cached, qk_inplace):
     // a row of the output per token, the heads where the norm's own tensor would have them
+    // Tensor addresses can be reused by a later graph. Only an elided norm can live in the conv
+    // output, and ggml_cuda_conv_alias_root requires that same output to supply V with a row tail.
+    // Check the live tensors before using a mapping left by the convolution.
+    const bool v_tail = src_v->view_src != nullptr && (src_v->view_src->flags & GGML_TENSOR_FLAG_ROW_TAIL) != 0;
     const ggml_tensor * qk_in = nullptr;
-    if (src_q->view_src != nullptr && src_q->view_src == src_k->view_src) {
+    if (v_tail && src_q->view_src != nullptr && src_q->view_src == src_k->view_src &&
+            (src_q->view_src->flags & GGML_TENSOR_FLAG_ELIDED)) {
         const auto it = ctx.conv_qk_inplace.find(src_q->view_src);
-        if (it != ctx.conv_qk_inplace.end()) {
-            qk_in = it->second;
+        if (it != ctx.conv_qk_inplace.end() && it->second == src_v->view_src &&
+                !ggml_cuda_elided_rescued(&ctx, src_q->view_src)) {
+            qk_in = src_v->view_src;
             q_d = (const float *) qk_in->data + src_q->view_offs / sizeof(float);
             k_d = (const float *) qk_in->data + src_k->view_offs / sizeof(float);
         }
@@ -177,7 +183,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const bool wmma = ggml_cuda_gdn_wmma_usable(dst);
     // v as a conv output with a row tail (graph_optimize gives one only to a batch the chunked kernels take)
-    const bool v_tail = dst->src[2]->view_src != nullptr && (dst->src[2]->view_src->flags & GGML_TENSOR_FLAG_ROW_TAIL) != 0;
     GGML_ASSERT((!v_tail || wmma) && "a conv output with a row tail read by a kernel that does not know it");
 
     gdn_replay_args rp = { nullptr, nullptr, 0, 0, neqk1 };
