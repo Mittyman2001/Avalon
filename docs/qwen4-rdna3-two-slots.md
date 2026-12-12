@@ -138,6 +138,24 @@ A [second, opt-in change](https://github.com/Mittyman2001/Avalon/commit/f05ef181
 
 At 2 × 32,768 prompt tokens with the fixed-depth Q8_0 recipe, the median time for an eight-row verify call was 28.535 ms for the ordered control (551 calls), 27.921 ms with the new switch (550), and 28.039 ms with the switch plus `GGML_CUDA_MOE_GROUP_GRID=32` (548). These are server-side call times. The corresponding median aggregate wall rates were 196.5, 198.0 and 198.6 tokens/s. Each used two warm 1,024-token pairs in one process. This small difference needs more repeats. A separate trial combining the switch with 8,192 batch and microbatch missed one short remapping check, with 13/14 correct. It did not return another client's marker. This does not isolate the cause. The switch stays experimental.
 
+## Reused Q/K mappings in GDN
+
+With the write-ordering fix alone I could still reproduce the six repeated-digit failures on my experimental two-sequence replay branch. A different GPU-side change resolved this reproduction.
+
+In [the convolution path](https://github.com/freriadoc/Avalon/blob/2d0c982a46/ggml/src/ggml-cuda/ggml-cuda.cu) a prompt convolution can write normalized queries and keys into its own output. The backend records a mapping from the omitted SCALE tensor to that output. A later graph can reuse a tensor address even though its queries and keys are separate. A pointer lookup alone then accepts an unrelated mapping. The producer requires a single sequence and a row tail. Both failing tool requests ran in a two-sequence batch.
+
+For the diagnostic I compared the recorded output pointer with the current V view's source, checking that the live tensor had a row tail. I used the short recipe at the top with the shared draft, 127,947 proposal IDs, adaptive depth 3, 81,920 per slot, split Q8_0, `-lv 4` and `LLAMA_GDN_REPLAY_MULTI=1 LLAMA_GDN_SLICES=1`. I enabled server generation tracing and speculative timing. Start a new engine for each trial.
+
+1. Prime slots 0 and 1 separately with different 4,096-token histories, one generated token each. Then run two paired 1,024-token continuations as described above. Repeat at 32,768.
+2. At temperature zero submit two 70-token exact-code requests together, exchange their slots, restore their original slots and repeat using automatic placement. The last pair reused 66 tokens per request.
+3. Submit two independent 205-token tool prompts together. Each asks for one function call with a synthetic order code followed by a receipt-only answer. Allow up to 128 generated tokens per call. Repeat through a private proxy and finish with two independent 32,768-token retrievals.
+
+Switching only the diagnostic check in one binary changed the result from 8/14 to 14/14. A second fresh start with the check also passed 14/14. Both checked runs bypassed five mismatched mappings, once with two sequences of 201 tokens and four times with two sequences of 129. All four direct and proxied tool cases and both retrievals had failed in the unchecked run.
+
+With the diagnostic **off**, setting only `GGML_CUDA_CONV_QK_INPLACE=0` to keep the norm allocated also gave 14/14. With two-sequence replay off and the diagnostic enabled there were no rejections and 14/14 passed. This reproduction used my own changes to two-sequence replay. I have not reproduced repeated digits on unmodified upstream or the patch attached to #129.
+
+[The focused change](https://github.com/Mittyman2001/Avalon/commit/d3d333dbf9f695be40450467c771914d93628d43) checks for the same live V source, a row tail, and an elided Q/K norm without a separate allocation. It leaves valid convolution reuse enabled and preserves the existing assertion for a missing result. This build passed the same 14 checks and both cancellations. The six two-slot HIP operator comparisons and eight standalone cache-ordering cases in each mode (plain and replay) also passed. The [one-file version based directly on 2d0c982](https://github.com/Mittyman2001/Avalon/commit/e8391d5c056dcad4fc909903b3890c39c40d8c49) has the same added and removed lines. Model and operator runs used the experimental branch. The upstream-only cherry-pick has not been built separately. Keep dual replay experimental pending broader tests.
+
 ## Opt-in changes for investigation
 
 * [Two-sequence GDN replay](https://github.com/Mittyman2001/Avalon/commit/8b4112d348948c5fb7a8090e2fdcab8ac9464b16) uses `LLAMA_GDN_REPLAY_MULTI=1`. Use separate snapshot files. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for state isolation and test scope.
