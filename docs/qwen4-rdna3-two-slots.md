@@ -1,0 +1,193 @@
+# Qwen4 two-slot experiment on the RX 7800 XT
+
+Linux, gfx1101, ROCm 10.2, one 16 GB GPU, Qwen4-35B-A3B Avalon IQ4K, Q8_0 MTP. Base [2d0c982a46](https://github.com/freriadoc/Avalon/commit/2d0c982a46b944f021ef7b414eb073f3ff7f57e0). These are single-host results from synthetic English and code-like archive continuations. Code and measurements were developed with Codex.
+
+## Short conversations
+
+Start with 163,840 total context and split KV. The following uses a draft with two duplicated weights omitted and 127,947 enabled draft IDs. The full target vocabulary remains available. Both omitted weights matched the target byte for byte. See below for the conversion and digests. The 200 tokens/s observation is **combined**. It does not describe long input, arbitrary requests or the throughput of each client.
+
+```sh
+GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 ./llama-server \
+  -m models/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf \
+  -md models/q1-shared.gguf --spec-draft-vocab models/english-code.bin \
+  --parallel 2 --no-kv-unified -c 163840 -b 4096 -ub 4096 -fa on --jinja --cache-ram 0 \
+  -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -ubd 1024 --spec-type draft-mtp \
+  --spec-draft-n-max 3 --host 127.0.0.1 --port 18087
+```
+
+Use two different histories of 4,096 tokens each after templating. Prime each pinned slot with one generated token and resubmit both together. Use temperature 1, top-p 0.95, top-k 20, min-p 0, repeat penalty 1, no thinking, seed 934615 plus slot number, prompt reuse on, EOS suppressed, 1,024 generated tokens each. Divide 2,048 final completion tokens by the time from the first submission until both responses finish. Reconcile usage against predicted counts. Results vary with the text and acceptance rate.
+
+| Draft | Combined wall tokens/s |
+|---|---:|
+| Full Q8_0 head on upstream | 172.0 |
+| Shared embeddings and head on upstream | 187.3 |
+| Shared with 127,947 draft IDs on upstream | 201.9 |
+| Same smaller vocabulary on the experimental build, three rounds | 196.6, 206.1, 205.1 |
+
+The first three are individual screening runs. One 57,344-ID selection using early tokenizer merges reduced acceptance enough to lose throughput. The experimental build at [5cc9ca4](https://github.com/Mittyman2001/Avalon/commit/5cc9ca4a4ccabd8c6da78a0c223bc7a9e66e0aa0) includes the opt-in experiments below. Replay and split gathers were off in this table. In a separate run with generation tracing, two client pairs through a local role-aware proxy achieved 207.5 and 205.1 tokens/s in the common generation interval. Those corresponding wall rates were 205.1 and 203.2.
+
+## Long conversations
+
+At 125,600 input tokens per client, 1,024 generated each, Q4_0 target KV, Q8_0 draft KV, full Q8_0 draft, depth 1 and 262,144 total context, the unmodified base gave 78.7 and 79.4 combined wall tokens/s with split KV, versus 124.9 and 137.6 with `--kv-unified --kv-unified-per-slot 131072`. One fresh start per layout, two measured rounds each. See [#135](https://github.com/freriadoc/Avalon/issues/135#issuecomment-7643069684) for the first-client Q4_0 performance cliff and GPU support fix.
+
+## Opt-in changes for investigation
+
+* [Two-sequence GDN replay](https://github.com/Mittyman2001/Avalon/commit/8b4112d348948c5fb7a8090e2fdcab8ac9464b16) uses `LLAMA_GDN_REPLAY_MULTI=1`. Use separate snapshot files. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for state isolation and test scope.
+* [Split KV gathering](https://github.com/Mittyman2001/Avalon/commit/7d58d36b7364cf1a2631d8d787772b411084b973) uses `LLAMA_QSA_SPLIT_GATHER=1`. Enable `LLAMA_QSA_SPLIT_TRACE=1` and `-lv 4` to inspect which batches take the path. Unsupported shapes use the existing attention path.
+* [Request measurements and mixed prefill](https://github.com/Mittyman2001/Avalon/commit/6b44cf9527fbb81c9d061ba892569bc684a55103) use `LLAMA_SERVER_TRACE_GENERATION=1` to log the cumulative commits per sequence. For a common interval, subtract counts at the later first commit from counts at the earlier last commit. Divide by that interval. Set `LLAMA_SERVER_PREFILL_SLICE` to a positive row limit to test a latency tradeoff when a text prompt arrives during generation. No limit by default.
+
+## Make the two draft files
+
+This Python 3 experiment assumes trusted copies of precisely the three IQ4K shards and the Q8_0 draft in a new `models/` directory. Check SHA-256 before running. It checks the GGUF layout, tokenizer and weights, and creates two new files exclusively. No weights are distributed here. It only supports this specific layout.
+
+| File | SHA-256 |
+|---|---|
+| Original mtp-Qwen4-35B-A3B-Q8_0.gguf | `26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2` |
+| q1-shared.gguf | `3d98565b20e6bb75ac8b2909a72e06e6b100efbd264738ab40dc6091fd33ffda` |
+| english-code.bin | `546c8fd35d0398e1be48a9600909ff1bc0cf2a1f73b78ed9817e83a64d0cb9af` |
+
+```python
+import hashlib
+import struct
+from pathlib import Path
+
+models = Path("models")
+draft = models / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+parts = sorted(models.glob("Qwen4-35B-A3B-Avalon-IQ4K-0000?-of-00003.gguf"))
+io = {"token_embd.weight", "output.weight"}
+
+
+def parse(path):
+    with path.open("rb") as f:
+        def value(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+
+        def string():
+            return f.read(value("Q"))
+
+        def field(t):
+            if t == 8:
+                return string()
+            if t == 9:
+                item = value("I")
+                return [field(item) for _ in range(value("Q"))]
+            return value("BbHhIif?xxQqd"[t])
+
+        assert f.read(4) == b"GGUF" and value("I") == 3
+        count = value("Q")
+        metadata = {}
+        for _ in range(value("Q")):
+            key = string().decode()
+            metadata[key] = field(value("I"))
+        end = f.tell()
+        tensors = {}
+        for _ in range(count):
+            start = f.tell()
+            name = string().decode()
+            shape = tuple(value("Q") for _ in range(value("I")))
+            dtype = value("I")
+            offset = value("Q")
+            assert name not in tensors
+            tensors[name] = (shape, dtype, offset, start, f.tell())
+        alignment = metadata.get("general.alignment", 32)
+        data = f.tell() + (-f.tell() % alignment)
+        return metadata, end, tensors, data
+
+def digest(path, start=0, size=None):
+    with path.open("rb") as f:
+        f.seek(start)
+        left = path.stat().st_size - start if size is None else size
+        h = hashlib.sha256()
+        while left > 0:
+            chunk = f.read(min(left, 2**22))
+            if not chunk:
+                raise EOFError(path)
+            h.update(chunk)
+            left -= len(chunk)
+        return h.hexdigest()
+
+
+def vocabulary(m):
+    # Invert GPT-2 byte-to-Unicode encoding (including space, tab and newline).
+    visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    inverse = {chr(b): b for b in visible}
+    inverse.update({chr(256+i): b for i, b in enumerate(sorted(set(range(256))-visible))})
+    tokens = m["tokenizer.ggml.tokens"]
+    types = m["tokenizer.ggml.token_type"]
+    assert len(tokens) == len(types) == 248320 and set(types) == {1, 3, 5}
+    single = set()
+    ids = []
+    for i, (token, kind) in enumerate(zip(tokens, types)):
+        if kind == 3:
+            ids.append(i)
+        elif kind == 1:
+            raw = bytes(inverse[c] for c in token.decode())
+            if len(raw) == 1:
+                single.add(raw[0])
+            if len(raw) == 1 or raw.isascii():
+                ids.append(i)
+    assert len(single) == 256 and m["tokenizer.ggml.eos_token_id"] in ids
+    assert len(ids) < len(tokens)
+    return ids
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("Run Python without optimization to enable validation")
+    assert len(parts) == 3
+    shared = models / "q1-shared.gguf"
+    vocab = models / "english-code.bin"
+    assert all(p.is_file() and not p.is_symlink() for p in [draft, parts[0]])
+    assert not models.is_symlink() and not shared.exists() and not vocab.exists()
+    a, _, target, data = parse(parts[0])
+    b, end, tensors, base = parse(draft)
+    for m in (a, b):
+        assert m["general.architecture"] == b"qwen4exp"
+        assert m["qwen4exp.embedding_length"] == 2048
+        assert m["tokenizer.ggml.model"] == b"gpt2"
+    assert all(a.get(k) == b.get(k) for k in a.keys() | b.keys() if k.startswith("tokenizer.ggml."))
+    assert not any(k.startswith("split.") for k in b)
+    assert len(tensors) == 32 and "d2t" not in tensors
+    ids = vocabulary(a)
+    size = 2048 * 248320 // 32 * 34  # Q8_0
+    for i, name in enumerate(sorted(io)):
+        assert tensors[name][:2] == target[name][:2] == ((2048, 248320), 8)
+        assert tensors[name][2] == i * size
+        sha = digest(draft, base + i * size, size)
+        assert sha == digest(parts[0], data + target[name][2], size)
+        print(name, size, sha)
+    kept = {k: v for k, v in tensors.items() if k not in io}
+    skip = 2 * size
+    assert min(v[2] for v in kept.values()) == skip
+    assert all(k.startswith("blk.40.") for k in kept)
+    alignment = b.get("general.alignment", 32)
+    with draft.open("rb") as src, shared.open("xb") as dst:
+        header = bytearray(src.read(end))
+        struct.pack_into("<Q", header, 8, len(kept))
+        dst.write(header)
+        for _, _, offset, start, stop in kept.values():
+            src.seek(start)
+            dst.write(src.read(stop - start - 8))
+            dst.write(struct.pack("<Q", offset - skip))
+        dst.write(bytes(-dst.tell() % alignment))
+        src.seek(base + skip)
+        while chunk := src.read(2**22):
+            dst.write(chunk)
+    meta, _, result, newbase = parse(shared)
+    assert meta == b and result.keys() == kept.keys()
+    for k, (shape, dtype, offset, _, _) in kept.items():
+        assert result[k][:3] == (shape, dtype, offset - skip)
+    payload = digest(draft, base + skip)
+    assert payload == digest(shared, newbase)
+    print("retained-payload", shared.stat().st_size - newbase, payload)
+    with vocab.open("xb") as f:
+        f.write(struct.pack(f"<{len(ids)}i", *ids))
+    assert list(struct.unpack(f"<{len(ids)}i", vocab.read_bytes())) == ids
+    print("IDs", len(ids), "Q8_0 bytes", len(ids) * 2176)
+    for path in (draft, shared, vocab):
+        print(path.name, path.stat().st_size, digest(path))
+
+
+if __name__ == "__main__":
+    main()
+```
