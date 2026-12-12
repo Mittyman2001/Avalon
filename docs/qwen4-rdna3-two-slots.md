@@ -44,6 +44,19 @@ build/bin/test-qwen4-split-qsa
 ROCR_VISIBLE_DEVICES=0 build/bin/test-qwen4-split-qsa --hip
 ```
 
+## Why 32K can miss the split path
+
+Four queries per client and 2,304 selected cells per query cost 9,216 gathered cells per stream. With the usual factor of four to account for scattered reads, the split test requires more than **36,864** KV cells. That leaves a 32K history on the dense path for the largest verification batches. The [split-only cost control](https://github.com/Mittyman2001/Avalon/commit/c080012) changes this crossover. It leaves the model's attention budget, top-k selection and one-stream policy intact.
+
+On the same experimental binary, enable `LLAMA_QSA_SPLIT_GATHER=1` and vary `LLAMA_QSA_SPLIT_MARGIN`. These runs used Q8_0 target and draft KV, 81,920 per slot, shared Q1 with 127,947 proposal IDs, adaptive depth 3 and 32,768 warm input tokens per client. Each round generated 1,024 tokens per client. One fresh start per setting with tracing.
+
+| Margin | Full pair wall tokens/s | Combined during overlap | Slower stream during overlap | 8-row paired target calls using gather |
+|---|---:|---:|---:|---:|
+| 4 (default) | 160.5, 161.3 | 162.7, 162.4 | 80.4, 81.1 | 0 / 510 |
+| 3 | 182.7, 189.3 | 185.5, 191.6 | 92.1, 95.5 | 507 / 507 |
+
+Counters cover KV lengths 32,768 through 33,792 in each process. The second process passed 12 isolation, tool and retrieval checks. Each 32K lookup had distinct expected values. The cutoff is a performance heuristic. This result does not establish an optimum for another GPU or geometry.
+
 ## When one client arrives during another reply
 
 For each row, prime two independent 32,768-token histories and start one warm stream. After its first content, submit a second request with prompt reuse disabled. Reverse the roles, with 768 generated tokens apiece each time. All cold requests reported zero cached tokens. The active request continued throughout. The table uses the slower direction for each metric. A stream event can contain multiple tokens.
