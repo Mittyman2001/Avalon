@@ -1256,6 +1256,10 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             if (q == cudaSuccess) {
                 break;
             }
+            if (q != cudaErrorNotReady) {
+                fprintf(stderr, "%s: grouped MMQ cudaEventQuery returned %d (%s)\n",
+                        __func__, (int) q, cudaGetErrorString(q));
+            }
             GGML_ASSERT(q == cudaErrorNotReady);
             (void) cudaGetLastError();
             if (!(*hooks->waiting)()) {

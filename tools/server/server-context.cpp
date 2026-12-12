@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -78,6 +79,16 @@ struct spec_timing {
     }
 };
 static spec_timing g_spec_timing;
+
+// Opt-in diagnostics for reconciling usage and the common generation window.
+// Avoid logging the text, token IDs, or request contents.
+static bool trace_generation() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_SERVER_TRACE_GENERATION");
+        return value && std::string(value) == "1";
+    }();
+    return enabled;
+}
 
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
@@ -2140,6 +2151,10 @@ private:
     }
 
     bool process_token(completion_token_output & result, server_slot & slot) {
+        if (trace_generation()) {
+            fprintf(stderr, "generation: us=%" PRId64 " slot=%d task=%d count=%d\n",
+                    ggml_time_us(), slot.id, slot.task->id, slot.stats.n_gen);
+        }
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -3774,6 +3789,16 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t decode_rows = batch.size();
+        static const int32_t prefill_slice = []() -> int32_t {
+            const char * value = std::getenv("LLAMA_SERVER_PREFILL_SLICE");
+            if (!value || !*value) {
+                return 0;
+            }
+            char * end = nullptr;
+            const long parsed = std::strtol(value, &end, 10);
+            return *end == '\0' && parsed > 0 && parsed < INT32_MAX ? (int32_t) parsed : 0;
+        }();
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -4323,6 +4348,15 @@ private:
                         }
                     }
 
+                    // Limit only the text prompt sharing a turn with an active peer.
+                    // Keep the checkpoint, shared-prefix and ubatch limits above.
+                    if (prefill_slice > 0 && params_base.n_parallel == 2 && decode_rows > 0 &&
+                            slot.can_split() && !slot.task->need_embd() && !input_tokens.has_mtmd &&
+                            !slot.task->is_child() && !slot.task->is_parent() && !wait_shared &&
+                            slot.task->decision.order.empty()) {
+                        n_batch_cur = std::min(n_batch_cur, decode_rows + std::min(prefill_slice, n_batch - decode_rows));
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_cur) {
                         // get next token to process
@@ -4606,6 +4640,15 @@ private:
             dw1 = ggml_time_us();
         });
         if (g_spec_timing.on && batch.view.size() <= 8) g_spec_timing.add(1, dt0, dw0, dw1);
+        if (trace_generation()) {
+            int32_t peer_rows = 0, prompt_rows = 0;
+            for (int i = off; i < off + batch.view.size(); ++i) {
+                peer_rows += batch.tokens[i].id_slot != batch.tokens[off].id_slot;
+                prompt_rows += batch.tokens[i].is_prompt;
+            }
+            fprintf(stderr, "verify: rows=%d other=%d prompt=%d us=%" PRId64 " status=%d\n",
+                    (int) batch.view.size(), peer_rows, prompt_rows, dw1 - dw0, ret);
+        }
 
         if (ret != 0) {
             snap_reqs.clear();
