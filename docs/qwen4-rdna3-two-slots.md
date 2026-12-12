@@ -26,6 +26,20 @@ Use two different histories of 4,096 tokens each after templating. Prime each pi
 
 The first three are individual screening runs. One 57,344-ID selection using early tokenizer merges reduced acceptance enough to lose throughput. The experimental build at [5cc9ca4](https://github.com/Mittyman2001/Avalon/commit/5cc9ca4a4ccabd8c6da78a0c223bc7a9e66e0aa0) includes the opt-in experiments below. Replay and split gathers were off in this table. In a separate run with generation tracing, two client pairs through a local role-aware proxy achieved 207.5 and 205.1 tokens/s in the common generation interval. Those corresponding wall rates were 205.1 and 203.2.
 
+## Two one-hour Q8 runs
+
+Two independent engine starts, each with 45 cycles. Same fixed depth 3, 256-row draft prefill suffix, [Q/K correction](https://github.com/Mittyman2001/Avalon/commit/d3d333dbf9f695be40450467c771914d93628d43), split Q8 caches and dual replay disabled. Input rotated between 4,096, 32,768 and 125,600 tokens per client. Each cycle primed both histories separately, ran one direct and one proxied concurrent pair at 1,024 outputs each, then checked short histories, tools and 4,096-token retrievals. The 32K cycles also introduced a cold history while a peer was generating, in both directions. Every third cycle tested cancellation during prefill and decode. Engine startup was about 13 seconds. These are diagnostics. **Both runs missed the strict answer-quality requirement.**
+
+| Input each | Warm pairs | Pair wall median | Wall ≥200 | Overlap median | Overlap ≥200 | Slower overlap median | Worst overlap | Median warm TTFT |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 60 | 202.75 | 47 | 204.57 | 49 | 101.59 | 163.37 | 58 ms |
+| 32,768 | 60 | 199.72 | 23 | 202.22 | 56 | 100.38 | 199.54 | 83 ms |
+| 125,600 | 60 | 186.76 | 0 | 189.61 | 0 | 94.21 | 161.78 | 127 ms |
+
+During 60 mixed arrivals the new 32K client took a median 12.59 seconds to first output. The largest peer output gap was 0.89 seconds. With no active peer the cold medians were 1.26 / 10.04 / 41.66 seconds. Median prompt rates were 3,268 / 3,268 / 3,019 tokens/s at the three depths.
+
+All 60 cancellation-and-replacement checks, 360 tool checks and 180 lookups passed. No foreign marker was observed. Of 720 short exact-code questions, 27 missed one particular code (27/360 for that prompt, 0/360 for the other). The 27 misses remain failures. They included 20 with zero cached tokens and seven with 66 cached tokens. One-slot and non-speculative controls also missed that short prompt. No guard stopped either run and the host reported no swap writes. Both lifetimes were excluded from the qualifying tables. This sample cannot establish application quality or isolation beyond the tested cases.
+
 ## Two full Q8 caches with the corrected Q/K mapping
 
 Use the fixed-depth command below on [d3d333d](https://github.com/Mittyman2001/Avalon/commit/d3d333dbf9f695be40450467c771914d93628d43) with `-ctk q8_0 -ctv q8_0`. Leave dual replay off. This keeps 131,072 tokens per slot, full target vocabulary, Q8_0 target and draft KV, and the same IQ4K model. I enabled generation tracing, speculative timing and hosted-expert counters for measurement. Two direct pairs followed by one through a local role-aware proxy per depth, 1,024 outputs each, one engine start. Rates in tokens/s. Cold requests prime one slot at a time, then warm requests reuse both histories.
