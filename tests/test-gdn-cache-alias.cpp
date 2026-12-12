@@ -8,10 +8,11 @@
 #include <cstring>
 #include <vector>
 
-static bool check(ggml_backend_t backend, bool control, bool defer, bool swap) {
+static bool check(ggml_backend_t backend, bool control, bool short_step, bool swap, bool replay) {
     // Enough heads to put the two sequences in different waves of thread blocks.
     constexpr int S = 64, H = 1024, D = S*S*H, width = S*H, row = 2*width + 2*H;
-    const int T = defer ? 1 : 2; // one-token replay window
+    const int T = short_step ? 1 : 2;
+    const bool defer = replay && short_step; // one-token replay window
     ggml_context * ctx = ggml_init({2u << 20, nullptr, true});
     auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2);
     auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
@@ -25,7 +26,9 @@ static bool check(ggml_backend_t backend, bool control, bool defer, bool swap) {
     auto * stash = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, row, 2, 2);
     auto * ctl = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 2);
     auto * gdn = ggml_gated_delta_net(ctx, q, k, v, gate, beta, state, 1);
-    ggml_gated_delta_net_set_replay(gdn, stash, ctl);
+    if (replay) {
+        ggml_gated_delta_net_set_replay(gdn, stash, ctl);
+    }
     if (control) {
         // Force the state tail to be materialized before any cache write.
         ggml_set_output(gdn);
@@ -81,20 +84,27 @@ static bool check(ggml_backend_t backend, bool control, bool defer, bool swap) {
             }
         }
     }
-    printf("%s ids=[%d,0] defer=%d mismatches=%d\n", control ? "separate-copy" : "default", indices[0], defer, errors);
+    printf("%s ids=[%d,0] T=%d defer=%d mismatches=%d\n", control ? "separate-copy" : "default", indices[0], T, defer, errors);
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     return errors == 0;
 }
 
 int main(int argc, char ** argv) {
-    if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--hip"))) {
-        fprintf(stderr, "usage: %s [--hip]\n", argv[0]);
-        return 2;
+    bool hip = false, replay = true;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--hip")) {
+            hip = true;
+        } else if (!std::strcmp(argv[i], "--plain")) {
+            replay = false;
+        } else {
+            fprintf(stderr, "usage: %s [--hip] [--plain]\n", argv[0]);
+            return 2;
+        }
     }
     ggml_cpu_init();
     ggml_backend_t backend = nullptr;
-    if (argc == 2) {
+    if (hip) {
         const char * disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
         if (disabled && std::atoi(disabled)) {
             fprintf(stderr, "unset GGML_CUDA_DISABLE_FUSION for the alias regression\n");
@@ -111,12 +121,12 @@ int main(int argc, char ** argv) {
         backend = ggml_backend_cpu_init();
         GGML_ASSERT(backend);
     }
-    printf("GDN cache alias test on %s\n", ggml_backend_name(backend));
+    printf("GDN cache alias test on %s, replay=%d\n", ggml_backend_name(backend), replay);
     bool ok = true;
     for (bool control : {true, false}) {
-        for (bool defer : {false, true}) {
+        for (bool short_step : {false, true}) {
             for (bool swap : {false, true}) {
-                ok &= check(backend, control, defer, swap);
+                ok &= check(backend, control, short_step, swap, replay);
             }
         }
     }
