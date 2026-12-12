@@ -1559,13 +1559,19 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // a fixed graph always gathers: a dense scan would cover every cell of the cache
     // split_equal packs consecutive sequences in stream order. Keep the split mask and gather each stream separately.
     static const bool split_env = getenv("LLAMA_QSA_SPLIT_GATHER") && atoi(getenv("LLAMA_QSA_SPLIT_GATHER")) != 0;
+    // Allow tuning the dense vs scattered read crossover without changing the number of selected rows.
+    // For four queries and 2304 selected rows per stream, 3 permits gathering at 32K, while 4 does not.
+    static const int split_margin = [] {
+        const char * s = getenv("LLAMA_QSA_SPLIT_MARGIN");
+        return s && s[0] >= '1' && s[0] <= '4' && !s[1] ? s[0] - '0' : 4;
+    }();
     const auto supported_kv = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
     const bool split = split_env && cparams.flash_attn && !cparams.kv_unified && cparams.n_seq_max == 2 &&
         ubatch.equal_seqs() && ubatch.n_seqs == 2 && ubatch.n_seqs_unq == 2 && 2*ubatch.n_seq_tokens == n_tokens &&
         n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS && mctx_hyb->get_n_stream() == 2 && inp_kpool->cache_safe &&
         kq_mask->ne[2] == 1 && kq_mask->ne[3] == 2 && kq_mask->ne[1] == ubatch.n_seq_tokens &&
         supported_kv(mctx_hyb->get_attn()->type_k()) && supported_kv(mctx_hyb->get_attn()->type_v()) &&
-        4*ubatch.n_seq_tokens*n_sel < n_kv;
+        split_margin*ubatch.n_seq_tokens*n_sel < n_kv;
     const bool single = cparams.flash_attn && kq_mask->ne[2]*kq_mask->ne[3] == 1 && (inp_kpool->fixed || 4*n_tokens*n_sel < n_kv);
     if (single || split) {
         const slice_sel ss  = select(0, n_tokens);
