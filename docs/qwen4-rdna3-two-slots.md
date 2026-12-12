@@ -64,11 +64,30 @@ For each row, prime two independent 32,768-token histories and start one warm st
 | Mixed prompt limit | New client to first output | Active stream p95 gap during wait | Longest gap | Both finished by |
 |---|---:|---:|---:|---:|
 | Default | 11.54 s | 1.44 s | 1.55 s | 21.32 s |
+| 2,048 | 12.62 s | 0.80 s | 0.86 s | 22.20 s |
 | 1,024 | 17.82 s | 0.56 s | 0.60 s | 27.26 s |
 | 512 | 27.36 s | 0.44 s | 0.46 s | 36.09 s |
 | 256 | 64.44 s | 0.52 s | 0.55 s | 72.58 s |
 
-These are Q8_0 split KV, 81,920 context per slot, shared Q1, 127,947 draft IDs, adaptive depth 3, target batch and microbatch 4,096. Generation and speculative timing were enabled. The default gave the fastest time to finish both requests. For an interactive peer the 1,024 setting reduced the longest observed pause by 61%. The 256 setting lost on both measures against 512. The limit applies only to eligible text prompts that share a scheduling turn with an active decode.
+These are Q8_0 split KV, 81,920 context per slot, shared Q1, 127,947 draft IDs, adaptive depth 3, target batch and microbatch 4,096. Generation and speculative timing were enabled. The default gave the fastest time to finish both requests. A 2,048-row limit cut the longest observed pause by 44% for about one extra second of first-output wait. The 1,024 setting reduced the longest observed pause by 61%. The 256 setting lost on both measures against 512. The limit applies only to eligible text prompts that share a scheduling turn with an active decode.
+
+## Ordering recurrent cache writes across sequences
+
+On gfx1101 I found a separate correctness problem in a small `GET_ROWS → GATED_DELTA_NET → CPY` graph. With a folded read the GPU kernel reads the source rows from the original cache. A fused copy writes its results to that cache in the same launch. If both sequences use row zero or the mapping is a swap, one block can write a row before a different block has read it. This is independent of the CPU checkpoint layout.
+
+[The guard and reproducer](https://github.com/Mittyman2001/Avalon/commit/e457ad35e5534ee405c908f14bfd8c52cd5378f3) keep a separate copy whenever multiple sequences read a folded gather. Single-sequence fusion stays available. Compile the standalone test against the matching checkout and run it on a free GPU with the ROCm runtime on the library path.
+
+```sh
+c++ -O2 -std=c++17 -Iggml/include tests/test-gdn-cache-alias.cpp \
+  -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml -lggml-cpu -lggml-base \
+  -o build/bin/test-gdn-cache-alias
+build/bin/test-gdn-cache-alias
+ROCR_VISIBLE_DEVICES=0 build/bin/test-gdn-cache-alias --hip
+```
+
+Each case checks three runs with analytic expected values. With the experimental replay support and the original fusion policy, the separate-copy controls passed. All four default cases failed. There were 196,608 mismatched floats for shared row IDs and 12,582,912 for swapped IDs, each in both the deferred and immediate cases. With the guard, HIP passed all eight cases, as did CPU. The exaggerated head count makes scheduling differences easier to observe.
+
+The model test is a separate question. With dual experimental replay enabled and one GDN slice, pinned and remapped short facts worked but both tool calls, their proxy retries and two uncached 32K lookups produced repeated digit 3. The matched control with replay off passed 14/14. The logged ROCm recurrent buffer fell from 504.75 MiB to 156.12 MiB. Leave experimental replay off. A small graph passing cannot establish model correctness. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for the workload.
 
 ## Opt-in changes for investigation
 
