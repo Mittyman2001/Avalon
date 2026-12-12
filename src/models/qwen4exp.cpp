@@ -1,4 +1,5 @@
 #include "models.h"
+#include "qwen4exp-qsa.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -1112,6 +1113,11 @@ public:
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, false, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos, pool_end, cell_pos, tok_pos, tok_rank, layout_meta, store_only,
                               tok_pos_rank);
+        static const bool trace = getenv("LLAMA_QSA_SPLIT_TRACE") && atoi(getenv("LLAMA_QSA_SPLIT_TRACE")) != 0;
+        if (trace && !store_only && ubatch->n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS) {
+            LLAMA_LOG_INFO("qsa split: %s seqs=%u tokens=%u kv=%u split_gather=%d\n",
+                    draft ? "draft" : "target", ubatch->n_seqs_unq, ubatch->n_tokens, n_kv, (int) split_gather);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1190,6 +1196,8 @@ public:
     bool fixed = false;
     // k_idxs and the blocks to re-pool only (build_inp_kpool)
     bool store_only = false;
+    bool draft = false;
+    bool split_gather = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(
@@ -1204,6 +1212,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
     inp->fixed      = fixed;
     inp->store_only = store_only;
+    inp->draft      = mtp_graph;
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     if (store_only) {
@@ -1548,13 +1557,25 @@ llama_model_qwen4exp::graph::qsa_sel llama_model_qwen4exp::graph::build_qsa_sel(
     // n_kv cells once for all queries, a gather moves n_sel cells per query (margin of 4 for its
     // scattered reads). One op gives the rows, one the mask (visibility at live slots, -inf at dead ones).
     // a fixed graph always gathers: a dense scan would cover every cell of the cache
-    if (cparams.flash_attn && kq_mask->ne[2]*kq_mask->ne[3] == 1 && (inp_kpool->fixed || 4*n_tokens*n_sel < n_kv)) {
+    // split_equal packs consecutive sequences in stream order. Keep the split mask and gather each stream separately.
+    static const bool split_env = getenv("LLAMA_QSA_SPLIT_GATHER") && atoi(getenv("LLAMA_QSA_SPLIT_GATHER")) != 0;
+    const auto supported_kv = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
+    const bool split = split_env && cparams.flash_attn && !cparams.kv_unified && cparams.n_seq_max == 2 &&
+        ubatch.equal_seqs() && ubatch.n_seqs == 2 && ubatch.n_seqs_unq == 2 && 2*ubatch.n_seq_tokens == n_tokens &&
+        n_tokens <= LLAMA_GRAPH_SMALL_MAX_TOKENS && mctx_hyb->get_n_stream() == 2 && inp_kpool->cache_safe &&
+        kq_mask->ne[2] == 1 && kq_mask->ne[3] == 2 && kq_mask->ne[1] == ubatch.n_seq_tokens &&
+        supported_kv(mctx_hyb->get_attn()->type_k()) && supported_kv(mctx_hyb->get_attn()->type_v()) &&
+        4*ubatch.n_seq_tokens*n_sel < n_kv;
+    const bool single = cparams.flash_attn && kq_mask->ne[2]*kq_mask->ne[3] == 1 && (inp_kpool->fixed || 4*n_tokens*n_sel < n_kv);
+    if (single || split) {
         const slice_sel ss  = select(0, n_tokens);
         const auto      vis = vis_of(0, n_tokens);
         qsa_sel res_g;
         res_g.rows     = ggml_qsa_select(ctx0, ss.sel_idx, ss.top_score, vis.first, vis.second, (int32_t) kpool, GGML_QSA_SELECT_ROWS);
         res_g.mask_sel = ggml_qsa_select(ctx0, ss.sel_idx, ss.top_score, vis.first, vis.second, (int32_t) kpool, GGML_QSA_SELECT_MASK);
         res_g.all_cells = inp_kpool->fixed;
+        res_g.row_streams = split ? 2 : 1;
+        inp_kpool->split_gather = split;
         cb(res_g.rows, "indexer_rows", il);
         cb(res_g.mask_sel, "indexer_sel", il);
         // the mask right after the rows, before the gathers that read them: ggml-alloc then cannot place it over the
@@ -1750,15 +1771,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // each query attends its gathered cells; all heads of a cell are adjacent, so a gathered row
         // is one whole cell
         const int64_t n_q = sel.rows->ne[1];
-        ggml_tensor * idx   = ggml_reshape_1d(ctx0, sel.rows, n_sel*n_q);
-        ggml_tensor * k_sel = ggml_get_rows(ctx0, ggml_view_2d(ctx0, k, k->ne[0]*k->ne[1], k->ne[2], k->nb[2], 0), idx);
-        // get_rows gives f32 and flash attention reads f16: converted right after the gather, so a backend can gather
-        // to f16 at once (ggml-cuda fuses the two: no f32 copy, written then read again)
-        k_sel = ggml_cast(ctx0, k_sel, GGML_TYPE_F16);
-        ggml_tensor * v_sel = ggml_get_rows(ctx0, ggml_view_2d(ctx0, v, v->ne[0]*v->ne[1], v->ne[2], v->nb[2], 0), idx);
-        v_sel = ggml_cast(ctx0, v_sel, GGML_TYPE_F16);
-        k_sel = ggml_reshape_4d(ctx0, k_sel, k->ne[0], k->ne[1], n_sel, n_q);
-        v_sel = ggml_reshape_4d(ctx0, v_sel, v->ne[0], v->ne[1], n_sel, n_q);
+        ggml_tensor * k_sel;
+        ggml_tensor * v_sel;
+        qwen4_qsa_gather(ctx0, sel.rows, sel.row_streams, k, v, k_sel, v_sel);
         cb(k_sel, "qsa_k_sel", il);
         cb(v_sel, "qsa_v_sel", il);
 
