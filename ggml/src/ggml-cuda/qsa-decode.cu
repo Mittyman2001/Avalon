@@ -466,7 +466,8 @@ bool ggml_cuda_qsa_decode_supported(const ggml_tensor * op) {
     const ggml_tensor * k = op->src[8];
     const ggml_tensor * v = op->src[9];
     const auto kv_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
-    return (idx_k->type == GGML_TYPE_F32 || idx_k->type == GGML_TYPE_F16 || idx_k->type == GGML_TYPE_Q8_0) &&
+    // Pooled index keys inherit the key cache type. The generic scorer uses qsa_dec_load for Q4_0.
+    return (idx_k->type == GGML_TYPE_F32 || kv_ok(idx_k->type)) &&
            kv_ok(k->type) && kv_ok(v->type) && op->src[0]->ne[0] % WARP_SIZE == 0 && op->src[1]->ne[0] <= 8*WARP_SIZE &&
            (int64_t) op->src[1]->ne[0]*op->src[1]->ne[1]*sizeof(float) <= 48*1024;
 }

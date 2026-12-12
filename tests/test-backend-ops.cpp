@@ -1230,6 +1230,7 @@ struct test_case {
     }
 
     virtual ggml_tensor * build_graph(ggml_context * ctx) = 0;
+    virtual bool requires_support(ggml_backend_t /* backend */) const { return false; }
     virtual ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) {
         GGML_UNUSED(ctx_weights);
         return build_graph(ctx);
@@ -1453,12 +1454,13 @@ struct test_case {
         }
 
         if (!supported) {
+            const bool required = requires_support(backend1);
             test_result result(unsupported_str, current_op_name, vars(), "test",
-                             false, false, "not supported");
+                             required, false, required ? "missing required backend support" : "not supported");
 
             print_test_result_locked(output_printer, result);
 
-            return test_status_t::NOT_SUPPORTED;
+            return required ? test_status_t::FAIL : test_status_t::NOT_SUPPORTED;
         }
 
         // post-graph sentinel
@@ -6200,6 +6202,11 @@ struct test_qsa_decode : public test_case {
     const int       pos_pattern; // 0: contiguous 1D tok_pos; 1: M-RoPE repeats (pos < rank); 2: draft gaps (pos > rank)
 
     std::string vars() override { return VARS_TO_STR8(n_cells, n_real, n_top, n_t, type_idx, type_K, type_V, pos_pattern); }
+    bool requires_support(ggml_backend_t backend) const override {
+        // A missing Q4_0 indexer used to move the entire fixed decode op to the CPU.
+        const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return type_idx == GGML_TYPE_Q4_0 && (strcmp(reg, "ROCm") == 0 || strcmp(reg, "CUDA") == 0);
+    }
     double max_nmse_err() override { return 5e-4; }
 
     test_qsa_decode(int64_t n_cells = 2048, int64_t n_real = 40, int64_t n_top = 64, int64_t n_t = 2,
@@ -6289,6 +6296,27 @@ struct test_qsa_decode : public test_case {
                 }
             } else if (strcmp(t->name, "meta") == 0) {
                 iv = { pos_pattern == 0 ? 0 : -1, (int32_t) n_real, 0, 0 };
+            } else if (type_idx == GGML_TYPE_Q4_0 && strcmp(t->name, "idx_k") == 0) {
+                // Opposite signs in the two nibbles, with a distinct scale per pool.
+                // Permute pool strengths so taking the first visible pools cannot pass.
+                std::vector<float> keys(ggml_nelements(t));
+                for (int64_t i = 0; i < n_cells; ++i) {
+                    const float scale = float(1 + ((i/kpool)*73) % 512) / 512.0f;
+                    for (int64_t d = 0; d < idx_dim; ++d) {
+                        keys[i*idx_dim + d] = d % 32 < 16 ? scale : -0.5f*scale;
+                    }
+                }
+                std::vector<uint8_t> packed(ggml_nbytes(t));
+                ggml_quantize_chunk(type_idx, keys.data(), packed.data(), 0, n_cells, idx_dim, nullptr);
+                ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+                continue;
+            } else if (type_idx == GGML_TYPE_Q4_0 && strcmp(t->name, "idx_q") == 0) {
+                std::vector<float> queries(ggml_nelements(t));
+                for (size_t i = 0; i < queries.size(); ++i) {
+                    queries[i] = i % 32 < 16 ? 1.0f : -1.0f;
+                }
+                ggml_backend_tensor_set(t, queries.data(), 0, ggml_nbytes(t));
+                continue;
             } else if (strcmp(t->name, "idx_q") == 0 || strcmp(t->name, "idx_k") == 0) {
                 init_tensor_uniform(t, 0.0f, 1.0f);   // positive scores: no ties at 0 after the relu
                 continue;
@@ -14102,6 +14130,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    for (int n_t : {1, 2}) {
+        // Short all-visible path and binding top-k (requires scoring the quantized index).
+        for (int n_real : {40, 300}) {
+            test_cases.emplace_back(new test_qsa_decode(2048, n_real, 64, n_t, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        }
+    }
     test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 2, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     for (int pos_pattern : { 1, 2 }) {
         for (int64_t n_real : { 0, 40, 300 }) {
