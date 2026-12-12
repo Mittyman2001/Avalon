@@ -26,6 +26,31 @@ Use two different histories of 4,096 tokens each after templating. Prime each pi
 
 The first three are individual screening runs. One 57,344-ID selection using early tokenizer merges reduced acceptance enough to lose throughput. The experimental build at [5cc9ca4](https://github.com/Mittyman2001/Avalon/commit/5cc9ca4a4ccabd8c6da78a0c223bc7a9e66e0aa0) includes the opt-in experiments below. Replay and split gathers were off in this table. In a separate run with generation tracing, two client pairs through a local role-aware proxy achieved 207.5 and 205.1 tokens/s in the common generation interval. Those corresponding wall rates were 205.1 and 203.2.
 
+## Fixed depth 3 with a shorter draft history
+
+This run kept the [ordered cache writes](https://github.com/Mittyman2001/Avalon/commit/e457ad35e5534ee405c908f14bfd8c52cd5378f3), the target's full history and its full output vocabulary. It used 2 × 131,072 context, Q4_0 target and Q8_0 draft KV, split KV, fixed depth 3, shared Q1 and 127,947 proposal IDs. Set `LLAMA_MTP_WINDOW=256`. On this revision the [prompt path](https://github.com/freriadoc/Avalon/blob/2d0c982a46/common/speculative.cpp#L2594-L2606) takes a suffix of **each eligible prompt batch** for the draft. It does not cap the entire draft history at 256. This is separate from the mixed prompt limit and the target KV precision.
+
+```sh
+LLAMA_MTP_ADAPT=0 LLAMA_MTP_WINDOW=256 LLAMA_QSA_SPLIT_GATHER=1 \
+LLAMA_QSA_SPLIT_MARGIN=3 LLAMA_SERVER_PREFILL_SLICE=2048 \
+GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 build/bin/llama-server \
+  -m models/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf \
+  -c 262144 -b 4096 -ub 4096 -fa on -ctk q4_0 -ctv q4_0 \
+  --parallel 2 --no-kv-unified --cache-ram 0 --jinja --host 127.0.0.1 --port 19055 --metrics \
+  -md models/q1-shared.gguf --spec-type draft-mtp --spec-draft-n-max 3 \
+  --spec-draft-p-min 0 -ubd 1024 -ctkd q8_0 -ctvd q8_0 --spec-draft-vocab models/english-code.bin
+```
+
+Two direct rounds and one through a private role-aware proxy at each depth on the same process. Each warm request generated 1,024 tokens with the forced-length sampler above. Common-window rates use per-sequence generation traces. Per-client cold prefill is the server's prompt rate in two successive zero-cache primes. Warm time to first output is the minimum and maximum across both clients. Rates are tokens/s.
+
+| Input each | Pair wall | Simultaneous | Slower client during overlap | Cold prefill | Warm first output |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 201.6–205.4 | 204.7–207.3 | 101.1–102.6 | 2,710–3,275 | 39–135 ms |
+| 32,768 | 203.6–204.1 | 206.2–206.8 | 102.5–102.9 | 3,260–3,280 | 53–111 ms |
+| 125,600 | 187.1–189.1 | 189.5–192.3 | 94.6–95.8 | 2,995–3,061 | 89–164 ms |
+
+A separate untraced start without the mixed limit gave 187.5, 186.3 and 191.9 wall tokens/s at 125,600. During a cold 32K arrival with the 2,048-row limit the active stream had a worst gap of 0.86 s and the arriving client's first output took 12.39 and 12.49 s. The main process passed 14 checks including 125,600-token independent retrieval, direct and proxied tools, history swaps and automatic placement. Cancelling a request during generation or prefill let a replacement finish alongside the peer.
+
 ## Results with the recurrent cache ordering fix
 
 These runs use [e457ad3](https://github.com/Mittyman2001/Avalon/commit/e457ad35e5534ee405c908f14bfd8c52cd5378f3), shared Q1, 127,947 draft IDs, fixed depth 3, split KV, draft Q8_0 and a split gather margin of 3. Use the short recipe above, set `LLAMA_QSA_SPLIT_GATHER=1 LLAMA_QSA_SPLIT_MARGIN=3 LLAMA_MTP_ADAPT=0`, and add `--spec-draft-p-min 0`. Keep dual replay off. For the long profile change total context to 262,144 and both target KV types to `q4_0`. The short build also used `LLAMA_SERVER_PREFILL_SLICE=2048`. The long run below left the prefill limit unset. Each pair generated 1,024 tokens per client with the same test settings. The first round at each depth was direct, followed by one or two pairs through the private proxy. Ranges cover all those rounds in one process per profile.
@@ -104,6 +129,14 @@ ROCR_VISIBLE_DEVICES=0 build/bin/test-gdn-cache-alias --hip
 Each case checks three runs with analytic expected values. With the experimental replay support and the original fusion policy, the separate-copy controls passed. All four default cases failed. There were 196,608 mismatched floats for shared row IDs and 12,582,912 for swapped IDs, each in both the deferred and immediate cases. With the guard, HIP passed all eight cases, as did CPU. The exaggerated head count makes scheduling differences easier to observe.
 
 The model test is a separate question. With dual experimental replay enabled and one GDN slice, pinned and remapped short facts worked but both tool calls, their proxy retries and two uncached 32K lookups produced repeated digit 3. The matched control with replay off passed 14/14. The logged ROCm recurrent buffer fell from 504.75 MiB to 156.12 MiB. Leave experimental replay off. A small graph passing cannot establish model correctness. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for the workload.
+
+### Plain upstream regression and an optional copy reduction
+
+The [same test with --plain](https://github.com/Mittyman2001/Avalon/blob/c6bfd63/tests/test-gdn-cache-alias.cpp) does not attach any replay inputs. I ran the binary with the unmodified 2d0c982a46 libraries on gfx1101. At both one and two tokens, all four separate-copy controls passed and all four fused shared-row or swap cases failed. For a shared source row the first value for the second sequence was −0.5 instead of −1. The guarded build passed all eight. These are synthetic graph results. Both controls and the guarded cases passed on CPU.
+
+A [second, opt-in change](https://github.com/Mittyman2001/Avalon/commit/f05ef1810b21da5d777c313a8d0c2eb690416999) materializes the input gather when there are multiple sequences, more than one token each and multiple rollback slots. This keeps a kernel boundary between cache reads and writes. When a sequence reads one state and writes four snapshots, copying the input instead of all outputs reduces memory traffic. Set `GGML_CUDA_GDN_GATHER_FIRST=1` on a fresh process. To check the graph compile `tests/test-gdn-snapshot-gather.cpp` in place of the source above, and run it on CPU and with `--hip` for both switch settings. The tests check eight combinations of sequence length and cache stride, with five sets of row IDs per graph. All 40 checks passed in each run.
+
+At 2 × 32,768 prompt tokens with the fixed-depth Q8_0 recipe, the median time for an eight-row verify call was 28.535 ms for the ordered control (551 calls), 27.921 ms with the new switch (550), and 28.039 ms with the switch plus `GGML_CUDA_MOE_GROUP_GRID=32` (548). These are server-side call times. The corresponding median aggregate wall rates were 196.5, 198.0 and 198.6 tokens/s. Each used two warm 1,024-token pairs in one process. This small difference needs more repeats. A separate trial combining the switch with 8,192 batch and microbatch missed one short remapping check, with 13/14 correct. It did not return another client's marker. This does not isolate the cause. The switch stays experimental.
 
 ## Opt-in changes for investigation
 
