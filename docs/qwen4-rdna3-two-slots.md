@@ -26,6 +26,20 @@ Use two different histories of 4,096 tokens each after templating. Prime each pi
 
 The first three are individual screening runs. One 57,344-ID selection using early tokenizer merges reduced acceptance enough to lose throughput. The experimental build at [5cc9ca4](https://github.com/Mittyman2001/Avalon/commit/5cc9ca4a4ccabd8c6da78a0c223bc7a9e66e0aa0) includes the opt-in experiments below. Replay and split gathers were off in this table. In a separate run with generation tracing, two client pairs through a local role-aware proxy achieved 207.5 and 205.1 tokens/s in the common generation interval. Those corresponding wall rates were 205.1 and 203.2.
 
+## Results with the recurrent cache ordering fix
+
+These runs use [e457ad3](https://github.com/Mittyman2001/Avalon/commit/e457ad35e5534ee405c908f14bfd8c52cd5378f3), shared Q1, 127,947 draft IDs, fixed depth 3, split KV, draft Q8_0 and a split gather margin of 3. Use the short recipe above, set `LLAMA_QSA_SPLIT_GATHER=1 LLAMA_QSA_SPLIT_MARGIN=3 LLAMA_MTP_ADAPT=0`, and add `--spec-draft-p-min 0`. Keep dual replay off. For the long profile change total context to 262,144 and both target KV types to `q4_0`. The short build also used `LLAMA_SERVER_PREFILL_SLICE=2048`. The long run below left the prefill limit unset. Each pair generated 1,024 tokens per client with the same test settings. The first round at each depth was direct, followed by one or two pairs through the private proxy. Ranges cover all those rounds in one process per profile.
+
+| Context per client | Target KV | Input each | Pairs | Wall tokens/s | Simultaneous tokens/s | Slower client in overlap |
+|---:|---|---:|---:|---:|---:|---:|
+| 81,920 | Q8 | 4,096 | 3 | 203.2–207.1 | 206.0–208.5 | 99.8–103.9 |
+| 81,920 | Q8 | 32,768 | 3 | 193.0–196.7 | 196.3–198.4 | 96.1–98.9 |
+| 131,072 | Q4 | 4,096 | 3 | 188.2–206.8 | 191.9–208.6 | 89.3–103.4 |
+| 131,072 | Q4 | 32,768 | 3 | 192.0–196.6 | 194.0–198.7 | 95.9–98.9 |
+| 131,072 | Q4 | 125,600 | 3 | 150.5–165.9 | 154.1–171.0 | 71.0–82.8 |
+
+The two profiles each passed 14 short-fact, remapping, automatic placement, direct and proxied tool, and independent retrieval checks. Retrieval depth was 32,768 and 125,600 respectively. Both profiles also passed replacement during active peer generation after a client disconnected during decode and during a 32,768-token prefill. These are synthetic checks. The 200 figure is aggregate throughput on short, warm histories. Draft acceptance can change considerably even in repeated trials.
+
 ## Long conversations
 
 At 125,600 input tokens per client, 1,024 generated each, Q4_0 target KV, Q8_0 draft KV, full Q8_0 draft, depth 1 and 262,144 total context, the unmodified base gave 78.7 and 79.4 combined wall tokens/s with split KV, versus 124.9 and 137.6 with `--kv-unified --kv-unified-per-slot 131072`. One fresh start per layout, two measured rounds each. See [#135](https://github.com/freriadoc/Avalon/issues/135#issuecomment-7643069684) for the first-client Q4_0 performance cliff and GPU support fix.
@@ -70,6 +84,8 @@ For each row, prime two independent 32,768-token histories and start one warm st
 | 256 | 64.44 s | 0.52 s | 0.55 s | 72.58 s |
 
 These are Q8_0 split KV, 81,920 context per slot, shared Q1, 127,947 draft IDs, adaptive depth 3, target batch and microbatch 4,096. Generation and speculative timing were enabled. The default gave the fastest time to finish both requests. A 2,048-row limit cut the longest observed pause by 44% for about one extra second of first-output wait. The 1,024 setting reduced the longest observed pause by 61%. The 256 setting lost on both measures against 512. The limit applies only to eligible text prompts that share a scheduling turn with an active decode.
+
+With the larger Q4 profile, a separate test at **125,600** input and 1,024 output per client used a 2,048-row mixed prefill limit. The active stream's longest gap fell from 1.73 s to 0.95 s. The cold client waited 52.15 and 52.21 seconds to first output, up from 47.53 and 47.00. Both replies completed in 62.95 and 63.41 seconds, up from 59.92 and 58.90. The cold prompts had zero cache reuse. The separate warm direct and proxy runs in this process reached 167.0 and 168.5 combined during overlap, 163.5 and 165.8 across whole requests.
 
 ## Ordering recurrent cache writes across sequences
 
