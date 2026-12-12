@@ -26,6 +26,22 @@ Use two different histories of 4,096 tokens each after templating. Prime each pi
 
 The first three are individual screening runs. One 57,344-ID selection using early tokenizer merges reduced acceptance enough to lose throughput. The experimental build at [5cc9ca4](https://github.com/Mittyman2001/Avalon/commit/5cc9ca4a4ccabd8c6da78a0c223bc7a9e66e0aa0) includes the opt-in experiments below. Replay and split gathers were off in this table. In a separate run with generation tracing, two client pairs through a local role-aware proxy achieved 207.5 and 205.1 tokens/s in the common generation interval. Those corresponding wall rates were 205.1 and 203.2.
 
+## Two full Q8 caches with the corrected Q/K mapping
+
+Use the fixed-depth command below on [d3d333d](https://github.com/Mittyman2001/Avalon/commit/d3d333dbf9f695be40450467c771914d93628d43) with `-ctk q8_0 -ctv q8_0`. Leave dual replay off. This keeps 131,072 tokens per slot, full target vocabulary, Q8_0 target and draft KV, and the same IQ4K model. I enabled generation tracing, speculative timing and hosted-expert counters for measurement. Two direct pairs followed by one through a local role-aware proxy per depth, 1,024 outputs each, one engine start. Rates in tokens/s. Cold requests prime one slot at a time, then warm requests reuse both histories.
+
+| Input each | Pair wall | Combined in overlap | Slower client in overlap | Cold tokens/s | Cold TTFT | Warm TTFT |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 202.5–204.9 | 204.7–207.1 | 102.0–102.6 | 2,738–3,291 | 1.25–1.50 s | 42–133 ms |
+| 32,768 | 197.6–202.1 | 200.9–204.4 | 98.7–102.2 | 3,262–3,270 | 10.03–10.06 s | 54–115 ms |
+| 125,600 | 134.1–188.7 | 145.8–192.3 | 53.5–95.6 | 2,975–3,040 | 41.37–42.28 s | 89–173 ms |
+
+At 125,600 the three wall rates were 188.7, 134.1 and 184.5. In the low round one stream accepted only 592/1,289 draft tokens while the other accepted 743/837. When a new 32,768-token history arrived during generation, first output took 12.57–12.59 s. The active peer's longest output gap was 0.87 s, with p95 up to 0.80 s **during** prompt processing.
+
+This start passed 14/14 synthetic checks including independent 125,600-token retrievals, history swaps, automatic placement, and direct and proxied tool calls. After a disconnect the engine released the slot in 0.15 s during decode and 1.38 s during prefill. A replacement finished with the peer still generating. Earlier Q8 and Q4 starts occasionally missed a separate short exact-code request. This also occurred with the old one-slot setup and with speculation disabled. None of those misses contained the other session's marker.
+
+I compared only cache precision with speculation disabled and the same IQ4K weights on five 1,000-token samples. Across 2,495 scored positions Q8_0 repeated exactly. Q4_0 keys and values changed 127 top choices (94.91% agreement), with perplexity 2.7123 vs 2.7007 for Q8_0. A top choice changing does not establish whether a task succeeds.
+
 ## Fixed depth 3 with a shorter draft history
 
 This run kept the [ordered cache writes](https://github.com/Mittyman2001/Avalon/commit/e457ad35e5534ee405c908f14bfd8c52cd5378f3), the target's full history and its full output vocabulary. It used 2 × 131,072 context, Q4_0 target and Q8_0 draft KV, split KV, fixed depth 3, shared Q1 and 127,947 proposal IDs. Set `LLAMA_MTP_WINDOW=256`. On this revision the [prompt path](https://github.com/freriadoc/Avalon/blob/2d0c982a46/common/speculative.cpp#L2594-L2606) takes a suffix of **each eligible prompt batch** for the draft. It does not cap the entire draft history at 256. This is separate from the mixed prompt limit and the target KV precision.
@@ -161,6 +177,20 @@ With the diagnostic **off**, setting only `GGML_CUDA_CONV_QK_INPLACE=0` to keep 
 * [Two-sequence GDN replay](https://github.com/Mittyman2001/Avalon/commit/8b4112d348948c5fb7a8090e2fdcab8ac9464b16) uses `LLAMA_GDN_REPLAY_MULTI=1`. Use separate snapshot files. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for state isolation and test scope.
 * [Split KV gathering](https://github.com/Mittyman2001/Avalon/commit/7d58d36b7364cf1a2631d8d787772b411084b973) uses `LLAMA_QSA_SPLIT_GATHER=1`. Enable `LLAMA_QSA_SPLIT_TRACE=1` and `-lv 4` to inspect which batches take the path. Unsupported shapes use the existing attention path.
 * [Request measurements and mixed prefill](https://github.com/Mittyman2001/Avalon/commit/6b44cf9527fbb81c9d061ba892569bc684a55103) use `LLAMA_SERVER_TRACE_GENERATION=1` to log the cumulative commits per sequence. For a common interval, subtract counts at the later first commit from counts at the earlier last commit. Divide by that interval. Set `LLAMA_SERVER_PREFILL_SLICE` to a positive row limit to test a latency tradeoff when a text prompt arrives during generation. No limit by default.
+
+## Single-slot comparison
+
+The control used upstream 3b5432edd with the original Q8_0 MTP file and adaptive depth 2. The candidate used unmodified 2d0c982a46 with the shared Q1 file, 127,947 proposal IDs and adaptive depth 4. Both used one slot, 163,840 context, batch and microbatch 8,192, draft microbatch 1,024, flash attention, Q8_0 target and draft KV and no RAM prompt cache. Use the short command with those settings and omit the dual flags. These results combine an engine update, draft preparation and depth change.
+
+| Prompt | Control decode | Candidate decode | Control wall | Candidate wall | Candidate cold TTFT |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 137.8 | 174.6 | 137.2 | 173.6 | 1.46 s |
+| 32,768 | 137.8 | 177.0 | 136.9 | 175.4 | 8.85–8.87 s |
+| 125,600 | 134.6 | 172.2 | 133.1 | 169.7 | 34.72–34.73 s |
+
+Descriptive medians of three warm 1,024-token runs per depth across two process starts. Includes the repeat processes that later missed short sampled answers. Cold prefill and first output barely changed. Each setup finished all 24 natural tasks correctly across those starts. A separate seed comparison over five short prompts, ten seeds, twice, gave 98/100 for the control and 99/100 for the candidate. The missed cases involved a short operator answer. These are repeated prompts with variable sampling. The difference is too small to establish an accuracy advantage.
+
+Pooled natural generation rose from 123.6–129.1 to 132.7–134.1 tokens/s, yet the twelve-task run took 64.38–64.62 s versus 63.43–63.53 s on the control. Output length varies and prompt processing dominates. The faster decode is most relevant when generating longer replies.
 
 ## Make the two draft files
 
