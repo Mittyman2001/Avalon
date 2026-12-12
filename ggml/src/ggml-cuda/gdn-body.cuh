@@ -9,11 +9,12 @@ constexpr int gdn_cols_per_warp = 4;
 
 // the deferred commit of ggml_gated_delta_net_set_replay
 struct gdn_replay_args {
-    float *     stash;   // [row, 2*w] (null: no replay)
-    const int * ctl;     // { n_prefix, read_half, defer }
+    float *     stash;   // [row, 2*w, slots] (null: no replay)
+    const int * ctl;     // { n_prefix, 2*slot + half, defer } per sequence
     int64_t     row;     // floats per token row: k [S_v*n_k_heads], v [S_v*H], g [H*(KDA ? S_v : 1)], beta [H]
     int64_t     w;       // token rows per half
     int64_t     n_k_heads;
+    int64_t     slots;
 };
 
 struct gated_delta_net_args {
@@ -106,11 +107,16 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
     const int64_t off_g  = off_v + (int64_t) S_v * H;
     const int64_t off_b  = off_g + (KDA ? (int64_t) S_v : 1) * H;
     if constexpr (replay) {
-        const int     n_prefix  = rp.ctl[0];
-        const int     read_half = rp.ctl[1];
-        defer = rp.ctl[2] != 0;
+        const int * ctl = rp.ctl + 3 * sequence;
+        const int n_prefix  = ctl[0];
+        const int read_half = ctl[1];
+        defer = ctl[2] != 0;
+        if (read_half < 0 || read_half / 2 >= rp.slots || n_prefix < 0 || n_prefix > rp.w || (defer && n_tokens > rp.w)) {
+            assert(false && "invalid gated delta net replay window");
+            return;
+        }
         const float * st_rd = rp.stash + (int64_t) read_half * rp.w * rp.row;
-        st_wr = rp.stash + (int64_t) (1 - read_half) * rp.w * rp.row;
+        st_wr = rp.stash + (int64_t) (read_half ^ 1) * rp.w * rp.row;
         for (int t = 0; t < n_prefix; t++) {
             const float * row    = st_rd + t * rp.row;
             const float * k_t    = row + iq1 * S_v;

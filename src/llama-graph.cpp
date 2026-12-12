@@ -479,8 +479,6 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-    GGML_UNUSED(ubatch);
-
     const int64_t n_rs = mctx->get_n_rs();
 
     // before s_copy, which consumes the pending rollback
@@ -492,8 +490,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         }
     }
     if (gdn_ctl) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(gdn_ctl->buffer) && ubatch->n_seqs == 1);
-        mctx->gdn_ctl_take((int32_t *) gdn_ctl->data, ubatch->n_seq_tokens);
+        GGML_ASSERT(ggml_backend_buffer_is_host(gdn_ctl->buffer) && gdn_ctl->ne[1] == ubatch->n_seqs);
+        mctx->gdn_ctl_take((int32_t *) gdn_ctl->data, *ubatch);
     }
 
     if (s_copy) {
@@ -1286,8 +1284,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         }
     }
     if (inp_rs->gdn_ctl) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->gdn_ctl->buffer) && ubatch->n_seqs == 1);
-        mctx->get_recr()->gdn_ctl_take((int32_t *) inp_rs->gdn_ctl->data, ubatch->n_seq_tokens);
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->gdn_ctl->buffer) && inp_rs->gdn_ctl->ne[1] == ubatch->n_seqs);
+        mctx->get_recr()->gdn_ctl_take((int32_t *) inp_rs->gdn_ctl->data, *ubatch);
     }
 
     if (inp_rs->s_copy) {
@@ -3968,7 +3966,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         ggml_set_name(inp->s_copy_s, "rs_s_copy_s");
         inp->s_copy_s_main  = ggml_view_1d(ctx0, inp->s_copy_s, n_seqs, 0);
         inp->s_copy_s_extra = ggml_view_1d(ctx0, inp->s_copy_s, n_rs - n_seqs, n_seqs * inp->s_copy_s->nb[0]);
-        inp->gdn_ctl = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 3);
+        inp->gdn_ctl = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 3, n_seqs);
         ggml_set_input(inp->gdn_ctl);
         ggml_set_name(inp->gdn_ctl, "gdn_ctl");
     }

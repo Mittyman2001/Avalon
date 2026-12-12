@@ -311,7 +311,7 @@ public:
     ggml_tensor * s_copy_s       = nullptr; // I32 [n_rs]
     ggml_tensor * s_copy_s_main  = nullptr; // I32 [n_seqs]
     ggml_tensor * s_copy_s_extra = nullptr; // I32 [n_rs - n_seqs]
-    ggml_tensor * gdn_ctl        = nullptr; // I32 [3], see ggml_gated_delta_net_set_replay
+    ggml_tensor * gdn_ctl        = nullptr; // I32 [3, n_seqs], see ggml_gated_delta_net_set_replay
 
     const llama_memory_recurrent_context * mctx;
 

@@ -180,9 +180,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const bool v_tail = dst->src[2]->view_src != nullptr && (dst->src[2]->view_src->flags & GGML_TENSOR_FLAG_ROW_TAIL) != 0;
     GGML_ASSERT((!v_tail || wmma) && "a conv output with a row tail read by a kernel that does not know it");
 
-    gdn_replay_args rp = { nullptr, nullptr, 0, 0, neqk1 };
+    gdn_replay_args rp = { nullptr, nullptr, 0, 0, neqk1, 0 };
     if (const ggml_tensor * stash = dst->src[6]) {
-        GGML_ASSERT(!keep_rs && n_seqs == 1);
+        GGML_ASSERT(!keep_rs && dst->src[7]->ne[1] == n_seqs && stash->ne[2] >= n_seqs);
+        rp.slots = stash->ne[2];
         rp.stash = (float *) stash->data;
         rp.ctl   = (const int *) dst->src[7]->data;
         rp.row   = stash->ne[0];

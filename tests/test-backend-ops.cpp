@@ -5632,10 +5632,12 @@ struct test_gated_delta_net_replay : public test_case {
     const bool    defer;
     const bool    kda;
     const bool    gather;   // the state read in a row cache by GET_ROWS (as the recurrent memory does)
+    const int     n_seqs;
+    const int     n_slots;
     static constexpr int64_t W = 4;
 
     std::string vars() override {
-        return VARS_TO_STR9(head_count, head_size, v_repeat, n_seq_tokens, n_prefix, read_half, defer, kda, gather);
+        return VARS_TO_STR11(head_count, head_size, v_repeat, n_seq_tokens, n_prefix, read_half, defer, kda, gather, n_seqs, n_slots);
     }
 
     // a long batch of Qwen3.8's shape takes the chunked recurrence (FP16 operands, gdn-wmma.cu)
@@ -5646,36 +5648,37 @@ struct test_gated_delta_net_replay : public test_case {
     bool run_whole_graph() override { return gather; }
 
     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int v_repeat = 1, int64_t n_seq_tokens = 3,
-            int n_prefix = 2, int read_half = 0, bool defer = true, bool kda = false, bool gather = false)
+            int n_prefix = 2, int read_half = 0, bool defer = true, bool kda = false, bool gather = false,
+            int n_seqs = 1, int n_slots = 1)
         : head_count(head_count), head_size(head_size), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_prefix(n_prefix),
-          read_half(read_half), defer(defer), kda(kda), gather(gather) {}
+          read_half(read_half), defer(defer), kda(kda), gather(gather), n_seqs(n_seqs), n_slots(n_slots) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t H = head_count * v_repeat;
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, 1);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, 1);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H, n_seq_tokens, 1);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H, n_seq_tokens, n_seqs);
         ggml_set_name(q, "q");
         ggml_set_name(k, "k");
         ggml_set_name(v, "v");
         const int64_t g_ne0 = kda ? head_size : 1;
-        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g_ne0, H, n_seq_tokens, 1);
-        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, 1);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g_ne0, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
         ggml_tensor * state = nullptr;
         if (gather) {
-            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_size * head_size * H, 3);
-            ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_size * head_size * H, n_seqs + 2);
+            ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(ids, "state_ids");
-            state = ggml_reshape_4d(ctx, ggml_get_rows(ctx, cache, ids), head_size, head_size, H, 1);
+            state = ggml_reshape_4d(ctx, ggml_get_rows(ctx, cache, ids), head_size, head_size, H, n_seqs);
         } else {
-            state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, H, 1);
+            state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, H, n_seqs);
             ggml_set_name(state, "state");
         }
         ggml_set_name(g,     "g");
         ggml_set_name(beta,  "beta");
         const int64_t row = head_size * head_count + head_size * H + g_ne0 * H + H;
-        ggml_tensor * stash = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row, 2 * W);
-        ggml_tensor * ctl   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+        ggml_tensor * stash = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, row, 2 * W, n_slots);
+        ggml_tensor * ctl   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_seqs);
         ggml_set_name(stash, "stash");
         ggml_set_name(ctl,   "ctl");
         q = ggml_l2_norm(ctx, q, 1e-6f);
@@ -5689,11 +5692,17 @@ struct test_gated_delta_net_replay : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "ctl") == 0) {
-                const int32_t c[3] = { n_prefix, read_half, defer ? 1 : 0 };
-                ggml_backend_tensor_set(t, c, 0, sizeof(c));
+                // Reverse the slots and give each window a different rollback and active half.
+                for (int i = 0; i < n_seqs; ++i) {
+                    const int slot = n_slots - 1 - i;
+                    const int32_t c[3] = { (int32_t) ((n_prefix + i) % (W + 1)), 2*slot + (read_half ^ (i & 1)), defer ? 1 : 0 };
+                    ggml_backend_tensor_set(t, c, i * sizeof(c), sizeof(c));
+                }
             } else if (strcmp(t->name, "state_ids") == 0) {
-                const int32_t r = 2;
-                ggml_backend_tensor_set(t, &r, 0, sizeof(r));
+                for (int i = 0; i < n_seqs; ++i) {
+                    const int32_t r = i + 2;
+                    ggml_backend_tensor_set(t, &r, i * sizeof(r), sizeof(r));
+                }
             } else if (strcmp(t->name, "g") == 0 || strcmp(t->name, "stash") == 0) {
                 init_tensor_uniform(t, -0.5f, -1e-4f);
             } else if (strcmp(t->name, "beta") == 0) {
@@ -14482,6 +14491,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 32, 1, 8, 2, 1, false, false)); // a longer ubatch: no defer
+    // A single active slot at a nonzero offset, then paired verification and prefill.
+    test_cases.emplace_back(new test_gated_delta_net_replay(4, 32, 1, 2, 2, 0, true, false, false, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net_replay(4, 32, 2, 3, 0, 1, true, true, false, 2, 2));
+    for (bool gather : { false, true }) {
+        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2, 3,  2, 0, true,  false, gather, 2, 2));
+        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2, 16, 4, 1, false, false, gather, 2, 2));
+    }
     // a prompt batch of Qwen3.8's (and Qwen4-35B-A3B's) shape after a deferred window: the prefix replayed, then the chunked kernels
     for (int n_prefix : { 0, 3 }) {
         for (bool gather : { false, true }) {

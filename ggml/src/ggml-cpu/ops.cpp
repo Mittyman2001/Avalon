@@ -11569,18 +11569,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * stash = dst->src[6];
     const bool replay = stash != nullptr;
     const int32_t * ctl = replay ? (const int32_t *) dst->src[7]->data : nullptr;
-    const int64_t n_prefix  = replay ? ctl[0] : 0;
-    const int64_t read_half = replay ? ctl[1] : 0;
-    const bool    defer     = replay && ctl[2] != 0;
-    GGML_ASSERT(!replay || K == 1);
+    GGML_ASSERT(!replay || (K == 1 && dst->src[7]->ne[1] == n_seqs));
     const int64_t st_row = replay ? stash->ne[0] : 0;
     const int64_t st_w   = replay ? stash->ne[1] / 2 : 0;
-    GGML_ASSERT(!defer || n_tokens <= st_w);
     const int64_t st_off_v = nek0 * nek1;
     const int64_t st_off_g = st_off_v + S_v * H;
     const int64_t st_off_b = st_off_g + neg0 * H;
-    const float * st_rd = replay ? (const float *) stash->data + read_half * st_w * st_row : nullptr;
-    float *       st_wr = replay ? (float *) stash->data + (1 - read_half) * st_w * st_row : nullptr;
 
     const int64_t per_thread = S_v + (K > 1 || replay ? S_v * S_v : 0);
     const int ith = params->ith;
@@ -11628,6 +11622,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+
+        const int64_t n_prefix  = replay ? ctl[3*iv3 + 0] : 0;
+        const int64_t read_half = replay ? ctl[3*iv3 + 1] : 0;
+        const bool    defer     = replay && ctl[3*iv3 + 2] != 0;
+        GGML_ASSERT(!replay || (read_half >= 0 && read_half / 2 < stash->ne[2] &&
+                    n_prefix >= 0 && n_prefix <= st_w && (!defer || n_tokens <= st_w)));
+        const float * st_rd = replay ? (const float *) stash->data + read_half * st_w * st_row : nullptr;
+        float *       st_wr = replay ? (float *) stash->data + (read_half ^ 1) * st_w * st_row : nullptr;
 
         // the kept tokens of the previous window, then (deferred) the state to commit
         for (int64_t t = 0; t < n_prefix; ++t) {
