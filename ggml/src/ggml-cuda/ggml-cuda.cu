@@ -6751,7 +6751,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         cuda_ctx->gdn_o16 = ggml_cuda_gdn_out16_plan(cuda_ctx, cgraph, i) ? node : nullptr;
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-        const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+        // A folded GET_ROWS may read a shared zero row or a permutation of cache rows.
+        // Blocks for different sequences cannot order an in-place write against those reads.
+        // Keep the separate CPY after all blocks finish, as for multi-sequence SSM scan.
+        const bool shared_reads = node->src[2]->ne[3] > 1 && ggml_cuda_gdn_state_gather_of(*cuda_ctx, node->src[5]);
+        const int nodes_to_skip = shared_reads ? 0 : ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
 #ifdef GGML_CUDA_DEBUG
             GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
