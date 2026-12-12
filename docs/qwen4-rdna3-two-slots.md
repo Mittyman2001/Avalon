@@ -44,6 +44,19 @@ build/bin/test-qwen4-split-qsa
 ROCR_VISIBLE_DEVICES=0 build/bin/test-qwen4-split-qsa --hip
 ```
 
+## When one client arrives during another reply
+
+For each row, prime two independent 32,768-token histories and start one warm stream. After its first content, submit a second request with prompt reuse disabled. Reverse the roles, with 768 generated tokens apiece each time. All cold requests reported zero cached tokens. The active request continued throughout. The table uses the slower direction for each metric. A stream event can contain multiple tokens.
+
+| Mixed prompt limit | New client to first output | Active stream p95 gap during wait | Longest gap | Both finished by |
+|---|---:|---:|---:|---:|
+| Default | 11.54 s | 1.44 s | 1.55 s | 21.32 s |
+| 1,024 | 17.82 s | 0.56 s | 0.60 s | 27.26 s |
+| 512 | 27.36 s | 0.44 s | 0.46 s | 36.09 s |
+| 256 | 64.44 s | 0.52 s | 0.55 s | 72.58 s |
+
+These are Q8_0 split KV, 81,920 context per slot, shared Q1, 127,947 draft IDs, adaptive depth 3, target batch and microbatch 4,096. Generation and speculative timing were enabled. The default gave the fastest time to finish both requests. For an interactive peer the 1,024 setting reduced the longest observed pause by 61%. The 256 setting lost on both measures against 512. The limit applies only to eligible text prompts that share a scheduling turn with an active decode.
+
 ## Opt-in changes for investigation
 
 * [Two-sequence GDN replay](https://github.com/Mittyman2001/Avalon/commit/8b4112d348948c5fb7a8090e2fdcab8ac9464b16) uses `LLAMA_GDN_REPLAY_MULTI=1`. Use separate snapshot files. See [#129](https://github.com/freriadoc/Avalon/issues/129#issuecomment-7643051152) for state isolation and test scope.
