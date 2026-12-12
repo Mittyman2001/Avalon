@@ -4405,6 +4405,15 @@ static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bo
                     !ggml_is_contiguous(n->src[5])) {
                 return false;
             }
+            // With multiple sequences we must separate cache reads from writes. A verification
+            // step reads one state per sequence but writes several snapshots. Materialize the
+            // smaller input so the normal GDN -> CPY fusion can store those snapshots directly.
+            // Check the same shape in the allocator plan and at execution, independent of row IDs.
+            static const bool gather_first = getenv("GGML_CUDA_GDN_GATHER_FIRST") &&
+                                             atoi(getenv("GGML_CUDA_GDN_GATHER_FIRST")) == 1;
+            if (gather_first && v->ne[3] > 1 && v->ne[2] > 1 && ggml_get_op_params_i32(n, 0) > 1) {
+                return false;
+            }
             // ggml-alloc frees the indices after the GET_ROWS: the GDN's own result may be placed over them, and
             // its blocks that finish first would overwrite indices others have not read yet (seen in a prefill:
             // a block then read its state far past the cache and hung the queue)
