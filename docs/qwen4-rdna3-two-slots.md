@@ -2,6 +2,34 @@
 
 Linux, gfx1101, ROCm 10.2, one 16 GB GPU, Qwen4-35B-A3B Avalon IQ4K, Q8_0 MTP. Base [2d0c982a46](https://github.com/freriadoc/Avalon/commit/2d0c982a46b944f021ef7b414eb073f3ff7f57e0). These are single-host results from synthetic English and code-like archive continuations. Code and measurements were developed with Codex.
 
+## One active client, asymmetric work and handoff
+
+Additional synthetic tests on [d3d333d](https://github.com/Mittyman2001/Avalon/commit/d3d333dbf9f695be40450467c771914d93628d43), using the full Q8 profile below. Direct loopback, two independent histories, split caches, 131,072 tokens per slot. The same-fork one-slot control has 131,072 total context and otherwise the same draft depth 3, prompt batch 4,096, Q8 target and draft, shared head, 256 draft suffix and QSA gather. The optimized single comparison uses base 2d0c982a46 at 163,840 with an 8,192 batch and adaptive depth 4. Two consecutive warm 1,024-token replies per point, only slot 0 generating. No model or serving settings outside the test processes were changed.
+
+| Input | Optimized single | Same fork, one slot | Same fork, two slots with one idle |
+|---:|---:|---:|---:|
+| 4,096 | 182.3 | 164.6 | 160.0 |
+| 8,192 | 181.9 | 167.0 | 163.2 |
+| 16,384 | 179.5 | 163.9 | 153.8 |
+| 32,768 | 178.4 | 164.0 | 140.6 |
+| 65,536 | 175.7 | 158.8 | 154.7 |
+| 98,304 | 169.7 | 159.5 | 146.8 |
+| 125,600 | 172.2 | 129.1 | 148.2 |
+
+The one-slot control at 125,600 had a 114.1 tokens/s reply with 53.7% acceptance. The apparent reversal there needs a larger sample. A restart at 32K gave 176.1 on optimized single and 136.7 on dual with one idle.
+
+On nine combinations from 16K+4K to 125,600+125,600, slot 0 retained 49–57% of optimized single speed while both clients generated. One warm 1,024-token pair per combination. At 32K+8K it gave 100.8 and 100.1 during common generation. A cold 8K arriving 1.25 s into the primary's 2,048-token reply took 3.19 s to first output. The primary managed only 6.6 tokens/s during that prefill, despite the steady 200.9 combined rate when warm. With a 2,048 prefill slice, the nine active-primary trials gave a median 5.3 primary tokens/s during prefill and a worst output gap of 0.98 s. After the helper's 128th commit the primary took a median 0.95 s for its next 128-token window. Steady decode, prefill contention and full request time give different answers.
+
+In two runs of 20 consecutive background stream cancellations, the primary finished all 12,288 tokens and recalled the right marker with 45,055 of 45,093 transcript tokens reused. Plain SSE, no conversation header, wait for slot 1 to become idle on /slots, replace the interrupted request with an unrelated short prompt. Median release was 85–86 ms with a 96 ms worst observation across these runs. Median disconnect-to-first-replacement-output was 561–562 ms, p95 820–835 ms, worst 845 ms. The replacement mix was half ~63-token and half 2K input. Replaying the interrupted 4K requests after that used zero prefix tokens. No foreign marker was observed. Markers do not establish general isolation. Original unconstrained answers often added formatting and missed strict grading. The separate shape-constrained run passed 20/20 replacement responses and 10/10 research restarts. API-level cancellation completion keyed by task and an optional active-decode budget during prefill would help scheduling.
+
+### Secondary admission and structured work
+
+The same full dual profile ran a 3,072-token primary stream with repeated short JSON verifications on slot 1. At 32K+8K, the two idle controls both measured 141.6 tokens/s for slot 0. With about 8,140 prompt tokens reused per helper request, slot 0 ran at 82.0 tokens/s with no delay, 118.9 with a 2 s wait after each response, 129.8 at 5 s, and 136.5 at 10 s. The helper finished 39, 9, 4 and 2 correct requests during those primary streams. Reprocessing a cold 8K every time left the primary at 21.2 tokens/s. At 125,600+8K the analogous warm and cold back-to-back numbers were 76.8 and 20.9. The client applied all admission delays.
+
+Testing adaptive draft depth four on the two-slot server raised the 32K idle-builder midpoint to 148.4 but a single paired run fell to 140.9 combined in overlap. Reducing the context to 81,920 each did not rescue adaptive four (143.0 combined). Fixed three at that smaller context reached 208.1. Start with fixed three for this hardware and concurrent decode. These are exploratory points.
+
+On a separate strict synthetic agent exercise with explicit system instructions, no prompt reuse and temperature zero, the two-slot engine scored 12/32 versus 13/32 serial. Fifteen of the dual failures contained correct JSON wrapped in a fenced block. Constraining the answer shape with JSON Schema, leaving tool selection unconstrained, raised this to 28/32 dual and 27/32 single. With low reasoning effort and a larger reply budget, both passed the same 30/32. This was two runs of 16 correlated checks including two-call chains, independent instructions and ~19K retrievals. The result cannot establish general quality parity. No grader was relaxed.
+
 ## Short conversations
 
 Start with 163,840 total context and split KV. The following uses a draft with two duplicated weights omitted and 127,947 enabled draft IDs. The full target vocabulary remains available. Both omitted weights matched the target byte for byte. See below for the conversion and digests. The 200 tokens/s observation is **combined**. It does not describe long input, arbitrary requests or the throughput of each client.
